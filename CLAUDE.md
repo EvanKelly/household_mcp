@@ -6,6 +6,7 @@
 - **HTTP REST API + SPA server**: `deploy/server.py` — Starlette app, wraps the same SQLite DB with JSON endpoints and serves the frontend
 - **Frontend**: `static/index.html` — single-file vanilla JS SPA (no framework, no build step)
 - **Database**: SQLite with WAL mode; path controlled by `HOUSEHOLD_DB_PATH` env var (loaded from `.env` in deploy server)
+- **Time zone**: timestamps are stored in UTC; "today", day boundaries and dates returned by the API use `HOUSEHOLD_TZ` (default `America/Denver`). `last_completed` is returned with a Mountain Time offset.
 
 ## Database Schema
 
@@ -34,14 +35,14 @@ History log of completions: `task_id`, `task_title`, `completed_at`, `completed_
 `id`, `title`, `status` (`Need`/`Have`/`packed`), `bag`, `priority` (1–3), `sort_order`, `created_at`.
 
 ### `packing_bags`
-`id`, `name`, `sort_order`.
+`name` (PK), `sort_order`.
 
 ### `feedback`
 User-submitted feature requests / bug reports from the UI: `id`, `text`, `created_at`.
 
 ## Task Status Logic
 
-Computed dynamically (not stored) by `_task_status()` in `server.py`:
+Computed dynamically (not stored) by `_task_status()` in `server.py`, using local (`HOUSEHOLD_TZ`) dates:
 
 - **"To Do"** — needs completion
 - **"Complete"** — completed within cadence window
@@ -52,6 +53,14 @@ Rules (simplified):
 - `scheduled_days`-based: find most recent scheduled weekday within cadence window
 - Plain cadence: daily = completed today; otherwise completed within 80% of cadence window
 - One-time + `next_due` > today+14 → Upcoming; else To Do if never completed
+
+### Effective due date
+
+`_effective_due()` in `server.py` gives every task a `due_date` (returned with `days_until_due`, negative = overdue, both in `HOUSEHOLD_TZ`):
+- `next_due` if set
+- scheduled days: the missed scheduled day if not done since, else the next scheduled weekday
+- plain cadence: `last_completed` date + cadence days; never completed → today
+- one-time without `next_due` → `null`
 
 ## HTTP API Endpoints (`deploy/server.py`)
 
@@ -89,16 +98,15 @@ Single file — all HTML, CSS, and JS inline. Key JS globals:
 | Household Tasks | `#view-household` / `#app` | `loadTasks()` → `render(tasks)` |
 | Calendar | `#view-calendar` | `loadCalendar()` → `renderCal()` / `renderCalSidebar()` / `renderCalGrid()` |
 | Recurring | `#view-recurring` / `#app-recurring` | `loadRecurring()` → `renderRecurring(tasks)` |
-| Bahamas Packing | `#view-packing` | `loadPacking()` → `renderPacking()` |
+| East Coast Trip Packing | `#view-packing` | `loadPacking()` → `renderPacking()` |
 
-The Packing tab button is hidden by default (`style="display:none"`).
 
 ### Key JS Functions
 
 - `taskCard(t, complete)` — renders a task card HTML string; used by both household and recurring views
 - `taskColor(t)` → `'tc-green'|'tc-blue'|'tc-orange'|'tc-red'|null` — cadence progress color
-- `daysOverdue(t)` → number or null
-- `render(tasks)` — groups tasks into To Do / Complete / Upcoming sections for the household view
+- `render(tasks)` — household view sections: **Today & Overdue** (To Do, `days_until_due <= 0`), **Upcoming** (To Do, due later; then undated one-time tasks, draggable), **Complete**, collapsed **Later** (status `Upcoming`, due > 14 days). Dated sections sort by `days_until_due`.
+- `dueLabel(t)` — "N days overdue" / "due today" / "due in N days" for To Do cards
 - `renderRecurring(tasks)` — filters to recurring only (`cadence_value != null`), groups same way
 - `switchTab(tab)` — shows/hides views, persists active tab, calls appropriate load function
 - `completeTask(id)` → opens "Who did it?" modal → `submitComplete(person)`
@@ -108,8 +116,8 @@ The Packing tab button is hidden by default (`style="display:none"`).
 ### Task Card Behavior
 
 - Recurring tasks: sorted alphabetically within each status group
-- One-time tasks: sorted by `sort_order`; draggable in the "To Do" section only
-- Drag handle (`⠿`) only appears on one-time To Do tasks
+- One-time tasks without a due date: sorted by `sort_order`, draggable (`taskCard(t, complete, draggable=true)`)
+- Drag handle (`⠿`) only appears on undated one-time To Do tasks
 
 ## Deployment
 

@@ -265,6 +265,9 @@
   .fab:hover { background: #1565c0; }
 
   .empty { text-align: center; color: #999; padding: 40px 0; }
+  .section-empty { color: #999; font-size: 0.9em; padding: 4px 0 8px; }
+  .subsection-label { color: #999; font-size: 0.8em; text-transform: uppercase; letter-spacing: 0.04em; margin: 14px 0 6px; }
+  .due-today { color: #e65100; font-weight: 600; }
 
   .upcoming-summary { cursor: pointer; list-style: none; padding: 8px 0; }
   .upcoming-summary h2 { display: inline; color: #888; }
@@ -652,23 +655,30 @@ function render(tasks) {
     return;
   }
 
-  const todoRecurring = tasks.filter(t => t.status === 'To Do' && t.cadence_value);
-  const todoOnce = tasks.filter(t => t.status === 'To Do' && !t.cadence_value);
+  // days_until_due is computed server-side in Mountain Time (negative = overdue).
+  const byDue = (a, b) => (a.days_until_due - b.days_until_due) || a.title.localeCompare(b.title);
+  const todo = tasks.filter(t => t.status === 'To Do');
+  const dueNow = todo.filter(t => t.days_until_due !== null && t.days_until_due <= 0).sort(byDue);
+  const dueSoon = todo.filter(t => t.days_until_due !== null && t.days_until_due > 0).sort(byDue);
+  const undated = todo.filter(t => t.days_until_due === null); // one-time, manual sort_order from server
   const doneRecurring = tasks.filter(t => t.status === 'Complete' && t.cadence_value);
   const doneOnce = tasks.filter(t => t.status === 'Complete' && !t.cadence_value);
-  const upcoming = tasks.filter(t => t.status === 'Upcoming');
+  const later = tasks.filter(t => t.status === 'Upcoming').sort(byDue);
 
-  let html = '';
+  let html = `<h2>Today &amp; Overdue (${dueNow.length})</h2>`;
+  if (dueNow.length) {
+    dueNow.forEach(t => html += taskCard(t, false));
+  } else {
+    html += '<div class="section-empty">Nothing due today.</div>';
+  }
 
-  if (todoRecurring.length || todoOnce.length) {
-    html += '<h2>To Do</h2>';
-    todoRecurring.forEach(t => html += taskCard(t, false));
-    if (todoRecurring.length && todoOnce.length) {
-      html += '<hr class="section-divider">';
-    }
-    if (todoOnce.length) {
+  if (dueSoon.length || undated.length) {
+    html += `<h2>Upcoming (${dueSoon.length + undated.length})</h2>`;
+    dueSoon.forEach(t => html += taskCard(t, false));
+    if (undated.length) {
+      html += '<div class="subsection-label">No due date</div>';
       html += '<div class="drag-list" id="drag-todo-once">';
-      todoOnce.forEach(t => html += taskCard(t, false));
+      undated.forEach(t => html += taskCard(t, false, true));
       html += '</div>';
     }
   }
@@ -682,9 +692,9 @@ function render(tasks) {
     doneOnce.forEach(t => html += taskCard(t, true));
   }
 
-  if (upcoming.length) {
-    html += `<details><summary class="upcoming-summary"><h2>Upcoming (${upcoming.length})</h2></summary>`;
-    upcoming.forEach(t => html += taskCard(t, false));
+  if (later.length) {
+    html += `<details><summary class="upcoming-summary"><h2>Later (${later.length})</h2></summary>`;
+    later.forEach(t => html += taskCard(t, false));
     html += '</details>';
   }
 
@@ -830,30 +840,13 @@ const UNIT_DAYS = { days: 1, weeks: 7, months: 30 };
 // JS: 0=Sun,1=Mon…6=Sat  →  map full day names to JS getDay() values
 const DAY_JS = { Sunday:0, Monday:1, Tuesday:2, Wednesday:3, Thursday:4, Friday:5, Saturday:6 };
 
-function daysOverdue(t) {
-  if (t.status !== 'To Do') return null;
-  if (!t.cadence_value) {
-    if (!t.next_due) return null;
-    const due = new Date(t.next_due + 'T00:00:00');
-    const over = Math.floor((Date.now() - due) / 86400000);
-    return over > 0 ? over : null;
-  }
-  const cadenceDays = t.cadence_value * UNIT_DAYS[t.cadence_unit];
-  if (t.scheduled_days) {
-    const nums = new Set(t.scheduled_days.split(',').map(d => DAY_JS[d.trim()]));
-    const now = new Date();
-    for (let delta = 0; delta <= cadenceDays; delta++) {
-      const d = new Date(now - delta * 86400000);
-      if (nums.has(d.getDay())) {
-        return delta > 0 ? delta : null; // delta=0 means due today, not overdue
-      }
-    }
-    return null;
-  }
-  if (!t.last_completed) return null;
-  const daysSince = Math.floor((Date.now() - new Date(t.last_completed)) / 86400000);
-  const over = daysSince - cadenceDays;
-  return over > 0 ? over : null;
+function dueLabel(t) {
+  if (t.status !== 'To Do' || t.days_until_due === null) return '';
+  const d = t.days_until_due;
+  if (d < 0) return `<span class="overdue">${-d} day${d === -1 ? '' : 's'} overdue</span>`;
+  if (d === 0) return '<span class="due-today">due today</span>';
+  if (d === 1) return 'due tomorrow';
+  return `due in ${d} days`;
 }
 
 function taskColor(t) {
@@ -868,7 +861,7 @@ function taskColor(t) {
   return 'tc-red';
 }
 
-function taskCard(t, complete) {
+function taskCard(t, complete, draggable = false) {
   let cls = 'task';
   if (complete) cls += ' complete';
   if (t.cadence === 'once') cls += ' once';
@@ -880,11 +873,9 @@ function taskCard(t, complete) {
   const isRecurring = !!t.cadence_value;
   const doneBtn = complete ? '' :
     `<button class="btn btn-done" onclick="completeTask('${t.id}')">Done</button>`;
-  const handle = (!complete && !isRecurring)
-    ? '<span class="drag-handle">⠿</span>' : '';
-  const overdue = daysOverdue(t);
-  const overdueBit = overdue !== null
-    ? ` · <span class="overdue">${overdue} day${overdue === 1 ? '' : 's'} overdue</span>` : '';
+  const handle = draggable ? '<span class="drag-handle">⠿</span>' : '';
+  const due = dueLabel(t);
+  const overdueBit = due ? ` · ${due}` : '';
   let metaText;
   if (!isRecurring) {
     metaText = t.next_due ? `due: ${t.next_due}` : 'once';

@@ -5,6 +5,7 @@ import sqlite3
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from fastmcp import FastMCP
 
@@ -17,6 +18,9 @@ mcp = FastMCP("household")
 # Database setup
 # ---------------------------------------------------------------------------
 DB_PATH = os.environ.get("HOUSEHOLD_DB_PATH", "household.db")
+
+# Timestamps are stored in UTC; "today" and day boundaries use the household's zone.
+LOCAL_TZ = ZoneInfo(os.environ.get("HOUSEHOLD_TZ", "America/Denver"))
 
 VALID_CADENCE_UNITS = ["days", "weeks", "months"]
 UNIT_DAYS = {"days": 1, "weeks": 7, "months": 30}
@@ -251,64 +255,107 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _now_local() -> datetime:
+    return datetime.now(LOCAL_TZ)
+
+
+def _today() -> date:
+    return _now_local().date()
+
+
+def _parse_ts(raw: str) -> datetime:
+    """Parse a stored ISO timestamp into LOCAL_TZ. Naive values are treated as UTC."""
+    ts = datetime.fromisoformat(raw)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(LOCAL_TZ)
+
+
+def _local_date_str(raw: str) -> str:
+    """YYYY-MM-DD of a stored timestamp, in LOCAL_TZ."""
+    return _parse_ts(raw).date().isoformat()
+
+
 def _task_status(row: sqlite3.Row) -> str:
     days = _cadence_days(row)
     next_due = row["next_due"]
+    today = _today()
+    upcoming_cutoff = today + timedelta(days=14)
+    last = _parse_ts(row["last_completed"]) if row["last_completed"] else None
 
     if days is None:
         # One-time task
-        if row["last_completed"]:
+        if last:
             return "Complete"
         if next_due:
-            today = datetime.now(timezone.utc).date()
-            due = date.fromisoformat(next_due)
-            return "Upcoming" if due > today + timedelta(days=14) else "To Do"
+            return "Upcoming" if date.fromisoformat(next_due) > upcoming_cutoff else "To Do"
         return "To Do"
 
     if next_due:
-        today = datetime.now(timezone.utc).date()
         due = date.fromisoformat(next_due)
-        if row["last_completed"] and days:
-            # Complete if last_completed is after the previous due date
+        if last:
+            # Complete if last_completed is on/after the previous due date
             prev_due = due - timedelta(days=days)
-            last = datetime.fromisoformat(row["last_completed"])
-            if last.tzinfo is None:
-                last = last.replace(tzinfo=timezone.utc)
             if last.date() >= prev_due:
-                return "Upcoming" if due > today + timedelta(days=14) else "Complete"
-        return "Upcoming" if due > today + timedelta(days=14) else "To Do"
+                return "Upcoming" if due > upcoming_cutoff else "Complete"
+        return "Upcoming" if due > upcoming_cutoff else "To Do"
 
     scheduled = _parse_scheduled_days(row["scheduled_days"])
-    now = datetime.now(timezone.utc)
 
     if scheduled:
         # Find the most recent scheduled weekday that falls within the cadence window.
         most_recent_due = None
         for delta in range(days + 1):
-            candidate = now - timedelta(days=delta)
+            candidate = today - timedelta(days=delta)
             if candidate.weekday() in scheduled:
                 most_recent_due = candidate
                 break
-        if most_recent_due is None:
+        if most_recent_due is None or last is None:
             return "To Do"
-        if not row["last_completed"]:
-            return "To Do"
-        last = datetime.fromisoformat(row["last_completed"])
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=timezone.utc)
-        return "Complete" if last.date() >= most_recent_due.date() else "To Do"
+        return "Complete" if last.date() >= most_recent_due else "To Do"
 
     # No scheduled days — plain time-based check.
-    if row["last_completed"] is None:
+    if last is None:
         return "To Do"
-    last = datetime.fromisoformat(row["last_completed"])
-    if last.tzinfo is None:
-        last = last.replace(tzinfo=timezone.utc)
-    # Daily tasks reset at midnight (calendar date) rather than a rolling 24h window.
+    # Daily tasks reset at local midnight rather than a rolling 24h window.
     if days == 1:
-        return "Complete" if last.date() >= now.date() else "To Do"
-    threshold = now - timedelta(days=days * 0.8)
+        return "Complete" if last.date() >= today else "To Do"
+    threshold = _now_local() - timedelta(days=days * 0.8)
     return "Complete" if last >= threshold else "To Do"
+
+
+def _effective_due(row: sqlite3.Row) -> date | None:
+    """The date the task is (or was) next due, in LOCAL_TZ terms.
+
+    None only for one-time tasks without a next_due. Never-completed recurring
+    tasks without a next_due are due today.
+    """
+    days = _cadence_days(row)
+    if row["next_due"]:
+        return date.fromisoformat(row["next_due"])
+    if days is None:
+        return None
+
+    today = _today()
+    last = _parse_ts(row["last_completed"]).date() if row["last_completed"] else None
+    scheduled = _parse_scheduled_days(row["scheduled_days"])
+
+    if scheduled:
+        most_recent = next(
+            (today - timedelta(days=d) for d in range(days + 1)
+             if (today - timedelta(days=d)).weekday() in scheduled),
+            None,
+        )
+        if most_recent is not None and (last is None or last < most_recent):
+            return most_recent
+        return next(
+            today + timedelta(days=d) for d in range(1, 8)
+            if (today + timedelta(days=d)).weekday() in scheduled
+        )
+
+    if last is None:
+        return today
+    return last + timedelta(days=days)
 
 
 def _cadence_label(cadence_value, cadence_unit, scheduled_days=None) -> str:
@@ -327,6 +374,7 @@ def _cadence_label(cadence_value, cadence_unit, scheduled_days=None) -> str:
 
 def _format_task(row: sqlite3.Row, completion_notes: list | None = None) -> dict:
     status = _task_status(row)
+    due = _effective_due(row)
     cadence_value = int(row["cadence_value"]) if row["cadence_value"] is not None else None
     cadence_unit = row["cadence_unit"]
     scheduled_days = row["scheduled_days"]
@@ -339,10 +387,12 @@ def _format_task(row: sqlite3.Row, completion_notes: list | None = None) -> dict
         "scheduled_days": scheduled_days,
         "notes": row["notes"] or "",
         "status": status,
-        "last_completed": row["last_completed"],
+        "last_completed": _parse_ts(row["last_completed"]).isoformat() if row["last_completed"] else None,
         "completed_by": row["completed_by"],
         "sort_order": row["sort_order"],
         "next_due": row["next_due"],
+        "due_date": due.isoformat() if due else None,
+        "days_until_due": (due - _today()).days if due else None,
         "category": row["category"] or None,
         "completion_notes": completion_notes or [],
         "created_at": row["created_at"],
@@ -604,10 +654,10 @@ def get_summary() -> str:
     if todo:
         def overdue_sort(t):
             if t["last_completed"] is None:
-                return datetime.min
-            return datetime.fromisoformat(t["last_completed"])
+                return (0,)
+            return (1, _parse_ts(t["last_completed"]))
 
-        most_overdue = sorted(todo, key=overdue_sort)[0]
+        most_overdue = min(todo, key=overdue_sort)
         if most_overdue["last_completed"]:
             lines.append(f"Most overdue: **{most_overdue['title']}** (last done {most_overdue['last_completed'][:10]})")
         else:
@@ -778,7 +828,7 @@ def edit_packing_item(
 def advance_packing_status(item_id: str) -> str:
     """Move a packing item to the next status.
 
-    need to buy -> need to pack -> packed.
+    Need -> Have -> packed.
     """
     conn = _get_db()
     row = conn.execute("SELECT * FROM packing_items WHERE id = ?", (item_id,)).fetchone()

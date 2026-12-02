@@ -30,6 +30,7 @@ from server import (
     _list_bags,
     _ensure_bag,
     _now_iso,
+    _local_date_str,
     _sort_tasks,
     _canonical_status,
     _parse_scheduled_days,
@@ -107,7 +108,7 @@ async def api_list_tasks(request: Request) -> JSONResponse:
             notes_by_task[tid] = []
         if len(notes_by_task[tid]) < 3:
             notes_by_task[tid].append({
-                "date": r["completed_at"][:10],
+                "date": _local_date_str(r["completed_at"]),
                 "by": r["completed_by"],
                 "note": r["note"],
             })
@@ -195,6 +196,9 @@ async def api_edit_task(request: Request) -> JSONResponse:
             except (TypeError, ValueError):
                 conn.close()
                 return JSONResponse({"error": "cadence_value must be an integer"}, status_code=400)
+            if cv < 1:
+                conn.close()
+                return JSONResponse({"error": "cadence_value must be 1 or greater"}, status_code=400)
             updates += ["cadence_value = ?", "cadence_unit = ?"]
             values += [cv, cu]
 
@@ -285,7 +289,7 @@ async def api_reorder_tasks(request: Request) -> JSONResponse:
 
     conn = _get_db()
     for i, tid in enumerate(task_ids):
-        conn.execute("UPDATE tasks SET sort_order = ? WHERE id = ? AND cadence IS NULL", (i, tid))
+        conn.execute("UPDATE tasks SET sort_order = ? WHERE id = ? AND cadence_value IS NULL", (i, tid))
     conn.commit()
     conn.close()
     return JSONResponse({"ok": True})
